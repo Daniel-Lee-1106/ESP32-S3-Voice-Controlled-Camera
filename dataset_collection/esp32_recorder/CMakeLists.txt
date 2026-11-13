@@ -1,0 +1,8 @@
+# cmake_minimum_required(VERSION 3.16.0)
+# include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+# project(ESP32S3_Voice_Recognition)
+cmake_minimum_required(VERSION 3.16)
+
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+
+project(esp32s3_voice_recognition)

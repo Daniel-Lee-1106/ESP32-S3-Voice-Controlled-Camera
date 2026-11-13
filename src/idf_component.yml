@@ -1,0 +1,5 @@
+dependencies:
+  espressif/esp-sr: "==2.6.1"
+  espressif/esp32-camera: "==2.1.4"
+  idf:
+    version: ">=5.3"
