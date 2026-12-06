@@ -18,7 +18,10 @@ static bool camera_ready = false;
 static std::atomic<bool> camera_stop_requested{false};
 
 static constexpr gpio_num_t CAMERA_GREEN_LED_PIN  = GPIO_NUM_21; // green LED for camera on
-static constexpr gpio_num_t CAMERA_RED_LED_PIN   = GPIO_NUM_2; // red LED for camera off
+static constexpr gpio_num_t CAMERA_RED_LED_PIN   = GPIO_NUM_1; // red LED for camera off
+static constexpr gpio_num_t CAMERA_COUNTDOWN_LED_PIN = GPIO_NUM_38; // yellow LED for counting down
+
+static SemaphoreHandle_t indicator_mutex = nullptr;
 
 static void camera_led_init()
 {
@@ -26,7 +29,8 @@ static void camera_led_init()
 
     config.pin_bit_mask =
         (1ULL << CAMERA_GREEN_LED_PIN) |
-        (1ULL << CAMERA_RED_LED_PIN);
+        (1ULL << CAMERA_RED_LED_PIN) |
+        (1ULL << CAMERA_COUNTDOWN_LED_PIN);
 
     config.mode = GPIO_MODE_OUTPUT;
     config.pull_up_en = GPIO_PULLUP_DISABLE;
@@ -38,10 +42,35 @@ static void camera_led_init()
     // Camera is OFF by default
     ESP_ERROR_CHECK(gpio_set_level(CAMERA_GREEN_LED_PIN, 0));
     ESP_ERROR_CHECK(gpio_set_level(CAMERA_RED_LED_PIN, 1));
+    ESP_ERROR_CHECK(gpio_set_level(CAMERA_COUNTDOWN_LED_PIN, 0));
 
     ESP_LOGI(CAM_TAG, "Camera OFF: RED LED ON");
+
+    indicator_mutex = xSemaphoreCreateMutex();
+    configASSERT(indicator_mutex != nullptr);
 }
 
+static void wake_led_blink()
+{
+    if (indicator_mutex == nullptr) {
+        return;
+    }
+
+    // Photo countdown has priority
+    if (xSemaphoreTake(indicator_mutex, 0) != pdTRUE) {
+        return;
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        gpio_set_level(CAMERA_COUNTDOWN_LED_PIN, 1);
+        vTaskDelay(pdMS_TO_TICKS(100));
+
+        gpio_set_level(CAMERA_COUNTDOWN_LED_PIN, 0);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    xSemaphoreGive(indicator_mutex);
+}
 
 
 static void camera_led_set(bool camera_on)
@@ -67,6 +96,7 @@ static void camera_led_set(bool camera_on)
 
 static SemaphoreHandle_t camera_mutex = nullptr;
 static int camera_mode = 0;
+static std::atomic<int> camera_countdown{0};
 
 static SemaphoreHandle_t photo_mutex = nullptr;
 static uint8_t *latest_photo = nullptr;
@@ -85,18 +115,15 @@ static esp_err_t camera_photo_storage_init()
     return ESP_OK;
 }
 
-static const int camera_effects[7] = {
-    0, 2, 1, 6, 3, 4, 5
+static const int camera_effects[4] = {
+    0, 2, 1, 6
 };
 
-static const char *camera_mode_names[7] = {
+static const char *camera_mode_names[4] = {
     "COLOR",
     "GRAYSCALE",
     "NEGATIVE",
-    "SEPIA",
-    "RED",
-    "GREEN",
-    "BLUE"
+    "SEPIA"
 };
 
 // Freenove ESP32-S3 WROOM OV3660 pin configuration
@@ -265,7 +292,7 @@ static void camera_next_mode()
     sensor_t *sensor = esp_camera_sensor_get();
 
     if (sensor != nullptr) {
-        int next = (camera_mode + 1) % 7;
+        int next = (camera_mode + 1) % 4;
 
         int result = sensor->set_special_effect(
             sensor, camera_effects[next]
@@ -320,15 +347,17 @@ static esp_err_t camera_status_handler(httpd_req_t *req)
     }
 
     // Return camera state and latest photo version
-    char json[128];
+    char json[192];
 
     snprintf(
         json,
         sizeof(json),
-        "{\"camera\":%s,\"mode\":\"%s\",\"photo_version\":%lu}",
+        "{\"camera\":%s,\"mode\":\"%s\","
+        "\"photo_version\":%lu,\"countdown\":%d}",
         ready ? "true" : "false",
         camera_mode_names[mode],
-        (unsigned long)photo_version.load()
+        (unsigned long)photo_version.load(),
+        camera_countdown.load()
     );
 
     httpd_resp_set_type(req, "application/json");
@@ -507,18 +536,27 @@ static esp_err_t camera_take_picture()
         return ESP_ERR_INVALID_STATE;
     }
 
+    // Reserve the yellow LED for photo countdown
+    xSemaphoreTake(indicator_mutex, portMAX_DELAY);
     // Three-second countdown
     for (int seconds = 3; seconds > 0; --seconds) {
+
+        // Publish countdown state to HTTP server
+        camera_countdown.store(seconds);
+
         ESP_LOGI(CAM_TAG, "Taking picture in %d...", seconds);
 
-        // Blink only the green LED
+        // Blink only the countdown LED
         // Red LED stays OFF during countdown
-        ESP_ERROR_CHECK(gpio_set_level(CAMERA_GREEN_LED_PIN, 0));
+        ESP_ERROR_CHECK(gpio_set_level(CAMERA_COUNTDOWN_LED_PIN, 1));
         vTaskDelay(pdMS_TO_TICKS(200));
 
-        ESP_ERROR_CHECK(gpio_set_level(CAMERA_GREEN_LED_PIN, 1));
+        ESP_ERROR_CHECK(gpio_set_level(CAMERA_COUNTDOWN_LED_PIN, 0));
         vTaskDelay(pdMS_TO_TICKS(800));
     }
+    // Countdown finished
+    camera_countdown.store(0);
+    xSemaphoreGive(indicator_mutex);
 
     // Capture after the countdown
     if (xSemaphoreTake(camera_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
@@ -581,6 +619,18 @@ static esp_err_t camera_take_picture()
              "Photo saved: %u bytes, version=%lu",
              (unsigned)new_size,
              (unsigned long)version);
+
+    // Photo successfully captured: yellow LED ON for 500 ms
+    if (xSemaphoreTake(indicator_mutex, portMAX_DELAY) == pdTRUE) {
+
+        ESP_ERROR_CHECK(gpio_set_level(CAMERA_COUNTDOWN_LED_PIN, 1));
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+
+        ESP_ERROR_CHECK(gpio_set_level(CAMERA_COUNTDOWN_LED_PIN, 0));
+
+        xSemaphoreGive(indicator_mutex);
+    }
 
     return ESP_OK;
 }

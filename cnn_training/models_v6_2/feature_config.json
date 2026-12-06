@@ -1,0 +1,73 @@
+{
+  "model_version": "v6_2_highpass_150hz_vad_full_epochs_macro_f1",
+  "training_epochs": 60,
+  "training_augmentation": {
+    "enabled": true,
+    "applied_to": "train_only_after_vad_alignment",
+    "probability": 0.8,
+    "time_shift_max_ms": 100,
+    "gain_range": [
+      0.8,
+      1.2
+    ],
+    "noise_mix_probability": 0.6,
+    "noise_source": "train_split_silence_only",
+    "noise_snr_db_range": [
+      15.0,
+      30.0
+    ],
+    "normalization": "clean_training_features_only"
+  },
+  "early_stopping": false,
+  "checkpoint_monitor": "val_macro_f1",
+  "architecture": "conv2d_flatten_dense",
+  "model_selection": "validation_macro_f1",
+  "vad_gate": "evaluated_separately_not_embedded_in_tflite",
+  "labels": [
+    "open_camera",
+    "close_camera",
+    "next_mode",
+    "take_picture",
+    "silence"
+  ],
+  "excluded_labels": [
+    "unknown"
+  ],
+  "vad_alignment": {
+    "enabled": true,
+    "method": "butterworth_highpass_energy_rms",
+    "highpass_cutoff_hz": 150.0,
+    "highpass_order": 4,
+    "highpass_implementation": "scipy.signal.sosfilt",
+    "highpass_detection_only": true,
+    "frame_ms": 20,
+    "noise_percentile": 20,
+    "noise_multiplier": 3.0,
+    "min_threshold": 0.001,
+    "pre_roll_ms": 150,
+    "target_start_ms": 200,
+    "min_active_ms": 60,
+    "skip_label": "silence"
+  },
+  "sample_rate": 16000,
+  "duration_seconds": 3,
+  "num_samples": 48000,
+  "frame_length": 512,
+  "frame_step": 256,
+  "fft_length": 512,
+  "mel_bins": 40,
+  "lower_hz": 80.0,
+  "upper_hz": 7600.0,
+  "log_floor": 1e-06,
+  "mel_filterbank": "tf.signal.linear_to_mel_weight_matrix",
+  "window": "periodic_hann",
+  "spectrum": "power",
+  "stft_pad_end": false,
+  "normalization_mean": -5.038841914000287,
+  "normalization_std": 4.590846940592037,
+  "input_shape": [
+    186,
+    40,
+    1
+  ]
+}

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <limits.h>
+#include <atomic>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -11,17 +12,17 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 
 #include "driver/i2s_std.h"
 
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
 #include "esp_afe_config.h"
-#include "esp_mn_iface.h"
-#include "esp_mn_models.h"
-#include "esp_mn_speech_commands.h"
 #include "model_path.h"
-#include "wifi_test.h"
+#include "audio_capture.h"
+#include "cnn_inference.h"
+#include "wifi_server.h"
 #include "freertos/queue.h"
 
 static const char *TAG = "VOICE_AI";
@@ -37,8 +38,14 @@ enum CameraCommand {
 // Camera command queue
 static QueueHandle_t camera_command_queue = nullptr;
 
-// Forward declaration
-static void send_camera_command(CameraCommand cmd);
+// Camera integration settings. Disable actions for a dry-run test.
+static constexpr bool CAMERA_ACTIONS_ENABLED = true;
+static constexpr float CAMERA_MIN_CONFIDENCE = 0.45f;
+static constexpr float CAMERA_MIN_MARGIN = 0.12f;
+
+// Camera commands are queued, never executed in the CNN task.
+static bool send_camera_command(CameraCommand cmd);
+static void dispatch_camera_prediction(const command_cnn::Prediction &prediction);
 
 // INMP441 microphone wiring
 static constexpr gpio_num_t MIC_BCLK = GPIO_NUM_41;
@@ -52,6 +59,8 @@ static i2s_chan_handle_t rx_channel = nullptr;
 static const esp_afe_sr_iface_t *afe_handle = nullptr;
 static esp_afe_sr_data_t *afe_data = nullptr;
 static srmodel_list_t *models = nullptr;
+static TaskHandle_t cnn_task_handle = nullptr;
+static std::atomic<bool> cnn_busy{false};
 
 static void init_microphone()
 {
@@ -177,147 +186,90 @@ static void feed_task(void *arg)
             }
         }
 
+        command_audio_on_pcm(pcm, frame_samples);
         afe_handle->feed(afe_data, pcm);
+    }
+}
+
+static void cnn_task(void *arg)
+{
+    int16_t *snapshot = static_cast<int16_t *>(heap_caps_malloc(
+        COMMAND_PCM_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!snapshot) {
+        ESP_LOGE(TAG, "CNN snapshot allocation failed");
+        vTaskDelete(nullptr);
+        return;
+    }
+    ESP_LOGI(TAG, "CNN task ready; camera actions %s",
+             CAMERA_ACTIONS_ENABLED ? "enabled" : "dry-run only");
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        xSemaphoreTake(command_publish_mutex, portMAX_DELAY);
+        memcpy(snapshot, command_published_buffer, COMMAND_PCM_BYTES);
+        xSemaphoreGive(command_publish_mutex);
+
+        const int64_t started = esp_timer_get_time();
+        const auto prediction = command_cnn::predict(snapshot);
+        const int64_t total_us = esp_timer_get_time() - started;
+        if (prediction.valid) {
+            ESP_LOGI(TAG, "CNN raw=%s, final=%s, VAD=%d",
+                     command_cnn::label(prediction.raw_class),
+                     command_cnn::label(prediction.final_class),
+                     prediction.vad_detected);
+            for (int i = 0; i < 5; ++i) {
+                ESP_LOGI(TAG, "CNN score %s=%.4f",
+                         command_cnn::label(i), prediction.scores[i]);
+            }
+            ESP_LOGI(TAG, "Timing features=%.1f ms, CNN=%.1f ms, total=%.1f ms",
+                     prediction.features_us / 1000.0,
+                     prediction.inference_us / 1000.0, total_us / 1000.0);
+            dispatch_camera_prediction(prediction);
+        } else {
+            ESP_LOGE(TAG, "CNN prediction failed");
+        }
+        // Re-enable WakeNet only after inference completes.
+        cnn_busy.store(false);
+        afe_handle->enable_wakenet(afe_data);
+        ESP_LOGI(TAG, "Say: Hi ESP");
     }
 }
 
 static void detect_task(void *arg)
 {
-    char *model_name = esp_srmodel_filter(
-        models,
-        ESP_MN_PREFIX,
-        ESP_MN_ENGLISH
-    );
-
-    if (!model_name) {
-        ESP_LOGE(TAG, "English MultiNet model not found");
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    ESP_LOGI(TAG, "MultiNet model: %s", model_name);
-
-    esp_mn_iface_t *multinet =
-        esp_mn_handle_from_name(model_name);
-
-    if (!multinet) {
-        ESP_LOGE(TAG, "MultiNet interface unavailable");
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    model_iface_data_t *model =
-        multinet->create(model_name, 6000);
-
-    if (!model) {
-        ESP_LOGE(TAG, "MultiNet initialization failed");
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    // MultiNet6 supports English text commands.
-    char command_pic[] = "TAKE A PICTURE";
-    char command_camera_off[] = "CLOSE CAMERA";
-    char command_next[] = "NEXT MODE";
-    char command_camera_on[] = "OPEN CAMERA";
-
-    ESP_ERROR_CHECK(esp_mn_commands_alloc(multinet, model));
-    ESP_ERROR_CHECK(esp_mn_commands_clear());
-    ESP_ERROR_CHECK(esp_mn_commands_add(1, command_pic));
-    ESP_ERROR_CHECK(esp_mn_commands_add(2, command_camera_off));
-    ESP_ERROR_CHECK(esp_mn_commands_add(3, command_next));
-    ESP_ERROR_CHECK(esp_mn_commands_add(4, command_camera_on));
-
-    esp_mn_error_t *command_errors =
-        esp_mn_commands_update();
-
-    if (command_errors != nullptr) {
-        ESP_LOGE(TAG, "MultiNet command update failed");
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    multinet->print_active_speech_commands(model);
-
-    int mn_samples = multinet->get_samp_chunksize(model);
-    int afe_samples = afe_handle->get_fetch_chunksize(afe_data);
-
-    if (mn_samples != afe_samples) {
-        ESP_LOGE(TAG, "AFE/MultiNet frame size mismatch");
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    bool awake = false;
-
+    bool waiting_for_recording = false;
+    uint32_t previous_version = command_published_version.load();
     ESP_LOGI(TAG, "Say: Hi ESP");
-
     while (true) {
-        afe_fetch_result_t *result =
-            afe_handle->fetch(afe_data);
-
+        afe_fetch_result_t *result = afe_handle->fetch(afe_data);
         if (!result || result->ret_value == ESP_FAIL) {
             ESP_LOGE(TAG, "AFE fetch failed");
             break;
         }
-
-        if (result->wakeup_state == WAKENET_DETECTED) {
-            ESP_LOGI(TAG, "Wake word detected!");
-            ESP_LOGI(TAG, "Listening for English command...");
-            multinet->clean(model);
-            awake = true;
+        if (waiting_for_recording &&
+            command_published_version.load() != previous_version) {
+            previous_version = command_published_version.load();
+            waiting_for_recording = false;
+            ESP_LOGI(TAG, "WAV ready at /command.wav; running CNN locally");
+            if (cnn_task_handle) xTaskNotifyGive(cnn_task_handle);
         }
+        if (result->wakeup_state == WAKENET_DETECTED &&
+            !waiting_for_recording && !cnn_busy.load()) {
+            cnn_busy.store(true);
+            afe_handle->disable_wakenet(afe_data);
+            if (command_audio_request_capture()) {
+                waiting_for_recording = true;
+                ESP_LOGI(TAG, "Wake word detected; speak a command now");
 
-        if (!awake) {
-            continue;
-        }
-
-        esp_mn_state_t state =
-            multinet->detect(model, result->data);
-
-        if (state == ESP_MN_STATE_DETECTED) {
-            esp_mn_results_t *recognized =
-                multinet->get_results(model);
-
-            if (recognized && recognized->num > 0) {
-                int command_id = recognized->command_id[0];
-
-                if (command_id == 1) {
-                    ESP_LOGI(TAG, "Recognized: TAKE_PICTURE");
-                    send_camera_command(CAMERA_CMD_TAKE_PICTURE);
-                } else if (command_id == 2) {
-                    ESP_LOGI(TAG, "Recognized: CAMERA_CLOSE");
-                    send_camera_command(CAMERA_CMD_CLOSE);
-                } else if (command_id == 3) {
-                    ESP_LOGI(TAG, "Recognized: NEXT_MODE");
-                    send_camera_command(CAMERA_CMD_NEXT_MODE);
-                } else if (command_id == 4) {
-                    ESP_LOGI(TAG, "Recognized: CAMERA_OPEN");
-                    send_camera_command(CAMERA_CMD_OPEN);
-                } else {
-                    ESP_LOGI(TAG, "Recognized ID: %d", command_id);
-                }
-
+                // Visual feedback for successful wake-up
+                wake_led_blink();
+            } else {
+                cnn_busy.store(false);
+                afe_handle->enable_wakenet(afe_data);
             }
-            awake = false;
-            multinet->clean(model);
-            afe_handle->enable_wakenet(afe_data);
-
-            ESP_LOGI(TAG, "Say: Hi ESP");
-            continue;
-        }
-
-        if (state == ESP_MN_STATE_TIMEOUT) {
-            awake = false;
-            afe_handle->enable_wakenet(afe_data);
-            ESP_LOGI(TAG, "Say: Hi ESP");
         }
     }
-
-    multinet->destroy(model);
     vTaskDelete(nullptr);
 }
-
 
 static void camera_control_task(void *arg)
 {
@@ -331,7 +283,9 @@ static void camera_control_task(void *arg)
             continue;
         }
 
-        // Store the result of camera operations
+        ESP_LOGI(TAG, "Camera action started: %d", static_cast<int>(cmd));
+
+        // Camera functions already use their own mutex for HTTP/stream safety.
         esp_err_t err = ESP_OK;
 
         switch (cmd) {
@@ -354,26 +308,79 @@ static void camera_control_task(void *arg)
 
         // Report camera operation failures
         if (err != ESP_OK) {
-            ESP_LOGE(
-                TAG,
-                "Camera command %d failed: %s",
-                static_cast<int>(cmd),
-                esp_err_to_name(err)
-            );
+            ESP_LOGE(TAG, "Camera action %d failed: %s",
+                     static_cast<int>(cmd), esp_err_to_name(err));
+        } else {
+            // NEXT_MODE reports sensor errors internally in camera_next_mode().
+            ESP_LOGI(TAG, "Camera action finished: %d", static_cast<int>(cmd));
         }
     }
 }
 
 
-static void send_camera_command(CameraCommand cmd)
+static bool send_camera_command(CameraCommand cmd)
 {
     if (camera_command_queue == nullptr) {
         ESP_LOGE(TAG, "Camera command queue unavailable");
-        return;
+        return false;
     }
 
     if (xQueueSend(camera_command_queue, &cmd, 0) != pdTRUE) {
         ESP_LOGW(TAG, "Camera command queue is full");
+        return false;
+    }
+    return true;
+}
+
+static void dispatch_camera_prediction(const command_cnn::Prediction &prediction)
+{
+    if (!prediction.valid || !prediction.vad_detected ||
+        prediction.final_class == 4) {
+        ESP_LOGI(TAG, "Camera action skipped: silence or no speech");
+        return;
+    }
+
+    // V6.2 labels: 0=open, 1=close, 2=next, 3=picture, 4=silence.
+    const int cls = prediction.final_class;
+    if (cls < 0 || cls > 3) {
+        ESP_LOGW(TAG, "Camera action skipped: invalid class %d", cls);
+        return;
+    }
+
+    const float confidence = prediction.scores[cls];
+    float runner_up = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        if (i != cls && prediction.scores[i] > runner_up) {
+            runner_up = prediction.scores[i];
+        }
+    }
+    const float margin = confidence - runner_up;
+    if (confidence < CAMERA_MIN_CONFIDENCE ||
+        margin < CAMERA_MIN_MARGIN) {
+        ESP_LOGW(TAG,
+                 "Camera action rejected: label=%s score=%.4f margin=%.4f",
+                 command_cnn::label(cls), confidence, margin);
+        return;
+    }
+
+    CameraCommand cmd;
+    switch (cls) {
+        case 0: cmd = CAMERA_CMD_OPEN; break;
+        case 1: cmd = CAMERA_CMD_CLOSE; break;
+        case 2: cmd = CAMERA_CMD_NEXT_MODE; break;
+        case 3: cmd = CAMERA_CMD_TAKE_PICTURE; break;
+        default: return;
+    }
+
+    if (!CAMERA_ACTIONS_ENABLED) {
+        ESP_LOGI(TAG, "Camera dry run: label=%s score=%.4f margin=%.4f",
+                 command_cnn::label(cls), confidence, margin);
+        return;
+    }
+
+    if (send_camera_command(cmd)) {
+        ESP_LOGI(TAG, "Camera action queued: %s score=%.4f margin=%.4f",
+                 command_cnn::label(cls), confidence, margin);
     }
 }
 
@@ -387,6 +394,7 @@ extern "C" void app_main(void)
                  MALLOC_CAP_SPIRAM
              ));
 
+    ESP_ERROR_CHECK(command_audio_init());
     init_microphone();
     wifi_test_start();
 
@@ -423,7 +431,8 @@ extern "C" void app_main(void)
     }
 
     ESP_LOGI(TAG, "Camera control task ready");
-    ESP_LOGI(TAG, "Camera is OFF. Say OPEN CAMERA to start.");
+    ESP_LOGI(TAG, "CNN local inference: camera commands %s",
+             CAMERA_ACTIONS_ENABLED ? "enabled" : "dry-run only");
 
 
     models = esp_srmodel_init("model");
@@ -445,6 +454,9 @@ extern "C" void app_main(void)
         return;
     }
 
+    // Keep AFE and WakeNet; command recording uses a fixed three-second window.
+    ESP_LOGI(TAG, "Command recording mode: fixed 3000 ms (no AFE end-of-speech stop)");
+
     afe_handle = esp_afe_handle_from_config(config);
 
     if (!afe_handle) {
@@ -458,6 +470,19 @@ extern "C" void app_main(void)
 
     if (!afe_data) {
         ESP_LOGE(TAG, "AFE creation failed");
+        return;
+    }
+
+    if (!command_cnn::initialize()) {
+        ESP_LOGE(TAG, "CNN initialization failed; audio tasks not started");
+        return;
+    }
+
+    // Start inference before audio tasks to avoid missing the first recording.
+    if (xTaskCreatePinnedToCore(
+            cnn_task, "cnn_inference", 16384, nullptr, 3,
+            &cnn_task_handle, 1) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start CNN task");
         return;
     }
 

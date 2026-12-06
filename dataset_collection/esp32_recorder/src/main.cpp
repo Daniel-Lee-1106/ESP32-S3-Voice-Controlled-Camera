@@ -10,7 +10,7 @@
 #include "driver/i2s_std.h"
 
 #include "dataset_recorder.h"
-#include "wifi_test.h"
+#include "wifi_server.h"
 
 static const char *TAG = "AUDIO_DATASET";
 

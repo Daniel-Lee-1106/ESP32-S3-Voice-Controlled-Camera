@@ -9,7 +9,7 @@
 #include "esp_wifi.h"
 #include "esp_http_server.h"
 #include "nvs_flash.h"
-#include "camera_test.h"
+#include "camera_control.h"
 static const char *WIFI_TAG = "WIFI_TEST";
 
 static const char *WIFI_SSID = "ESP32-Voice-Camera"; // set your WiFi name
@@ -66,6 +66,48 @@ static esp_err_t wifi_home_handler(httpd_req_t *req)
             color: #94a3b8;
             font-size: 14px;
         }
+
+        .preview-container {
+            position: relative;
+        }
+
+        #countdown {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+
+            font-size: 100px;
+            font-weight: bold;
+            color: white;
+            text-shadow: 0 0 15px black;
+
+            display: none;
+            pointer-events: none;
+        }
+
+        #flash {
+            position: absolute;
+            inset: 0;
+            background: white;
+            border-radius: 12px;
+            opacity: 0;
+            pointer-events: none;
+            z-index: 10;
+        }
+
+        #flash.active {
+            animation: shutterFlash 150ms ease-out;
+        }
+
+        @keyframes shutterFlash {
+            from {
+                opacity: 1;
+            }
+            to {
+                opacity: 0;
+            }
+        }
     </style>
 </head>
 
@@ -75,7 +117,11 @@ static esp_err_t wifi_home_handler(httpd_req_t *req)
 
         <h3>Current Mode: <span id="mode">Loading...</span></h3>
 
-        <img id="preview" alt="Camera Preview">
+        <div class="preview-container">
+            <img id="preview" alt="Camera Preview">
+            <div id="countdown"></div>
+            <div id="flash"></div>
+        </div>
         <h3>Last Captured Photo</h3>
 
         <img
@@ -108,7 +154,18 @@ static esp_err_t wifi_home_handler(httpd_req_t *req)
     const savePhoto = document.getElementById('savePhoto');
 
     let lastPhotoVersion = 0;
+    let lastFlashVersion = null;
 
+    function triggerFlash() {
+        const flash = document.getElementById('flash');
+
+        flash.classList.remove('active');
+
+        // Restart the CSS animation
+        void flash.offsetWidth;
+
+        flash.classList.add('active');
+    }
     const streamUrl =
         'http://' + location.hostname + ':81/stream';
 
@@ -175,6 +232,25 @@ static esp_err_t wifi_home_handler(httpd_req_t *req)
 
             const data = await response.json();
 
+            const countdownLabel =
+                document.getElementById('countdown');
+
+            if (data.camera && data.countdown > 0) {
+                countdownLabel.textContent = data.countdown;
+                countdownLabel.style.display = 'block';
+            } else {
+                countdownLabel.style.display = 'none';
+            }
+
+            // Trigger flash only when a new photo is captured
+            if (lastFlashVersion !== null &&
+                data.photo_version > lastFlashVersion) {
+
+                triggerFlash();
+            }
+
+            lastFlashVersion = data.photo_version;
+
             // Display a newly captured photo
             if (data.photo_version > 0 &&
                 data.photo_version !== lastPhotoVersion) {
@@ -239,7 +315,7 @@ static esp_err_t wifi_home_handler(httpd_req_t *req)
     }
 
     updateMode();
-    setInterval(updateMode, 1000);
+    setInterval(updateMode, 200);
 </script>
 
 </body>
@@ -390,6 +466,19 @@ static void wifi_test_start()
         server,
         &capture_uri
     ));
+
+    // Serve WakeNet-triggered raw microphone recordings for PC inference.
+    httpd_uri_t command_status_uri = {};
+    command_status_uri.uri = "/command/status";
+    command_status_uri.method = HTTP_GET;
+    command_status_uri.handler = command_audio_status_handler;
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &command_status_uri));
+
+    httpd_uri_t command_wav_uri = {};
+    command_wav_uri.uri = "/command.wav";
+    command_wav_uri.method = HTTP_GET;
+    command_wav_uri.handler = command_audio_wav_handler;
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &command_wav_uri));
 
     ESP_LOGI(WIFI_TAG, "HTTP server started");
     ESP_LOGI(WIFI_TAG, "Camera URL: http://192.168.4.1/capture");
